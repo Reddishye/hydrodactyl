@@ -55,7 +55,6 @@ const Console = () => {
     const TERMINAL_PRELUDE = '\u001b[1m\u001b[33mcontainer@hydrodactyl~ \u001b[0m';
     const ref = useRef<HTMLDivElement>(null);
     const resizeObserverRef = useRef<ResizeObserver | null>(null);
-    const keyDownRef = useRef<((e: globalThis.KeyboardEvent) => void) | null>(null);
     const terminal = useMemo(() => new Terminal({ ...terminalProps, rows: 30 }), []);
     const fitAddon = useMemo(() => new FitAddon(), []);
     const searchAddon = useMemo(() => new SearchAddon(), []);
@@ -172,12 +171,51 @@ const Console = () => {
         }
     }, []);
 
+    const handleCopy = useCallback(
+        (e: ClipboardEvent) => {
+            const activeElement = document.activeElement;
+            const isInputSelection =
+                (activeElement instanceof HTMLInputElement || activeElement instanceof HTMLTextAreaElement) &&
+                activeElement.selectionStart !== activeElement.selectionEnd;
+
+            if (isInputSelection || window.getSelection()?.toString()) {
+                return;
+            }
+
+            const selection = terminal.getSelection();
+            if (!selection) {
+                return;
+            }
+
+            if (!e.clipboardData) {
+                return;
+            }
+
+            e.clipboardData.setData('text/plain', selection);
+            e.preventDefault();
+        },
+        [terminal],
+    );
+
     useEffect(() => {
+        // Add global keydown listener
         document.addEventListener('keydown', handleGlobalKeyDown);
+        document.addEventListener('copy', handleCopy);
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible' && connected && instance) {
+                terminal.clear();
+                instance.send(SocketRequest.SEND_LOGS);
+            }
+        };
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+
         return () => {
             document.removeEventListener('keydown', handleGlobalKeyDown);
+            document.removeEventListener('copy', handleCopy);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
-    }, [handleGlobalKeyDown]);
+    }, [handleGlobalKeyDown, handleCopy, connected, instance, terminal]);
 
     // Auto-focus input on component mount
     useEffect(() => {
@@ -203,39 +241,18 @@ const Console = () => {
                 terminal.open(ref.current);
                 fitAddon.fit();
 
-                // Keep textarea enabled so keyboard events reach xterm's input
-                // pipeline (required for attachCustomKeyEventHandler to fire).
-                // Drop it from tab order so focus stays on the command input.
-                // disableStdin prevents any key data from being emitted.
+                // Lock the terminal canvas. The hidden `.xterm-helper-textarea` is
+                // xterm's only keyboard entry point — disabling it (and dropping it
+                // from the tab order) means the canvas can never gain focus and no
+                // keystrokes reach xterm's input pipeline, so nothing (scroll-on-key,
+                // the copy handler below, IME, etc.) ever fires. This is on top of
+                // `disableStdin`, which only suppresses emitted data. Output rendering,
+                // mouse text-selection, and native viewport scrolling are unaffected;
+                // command input still flows through the dedicated box below.
                 if (terminal.textarea) {
                     terminal.textarea.tabIndex = -1;
+                    terminal.textarea.disabled = true;
                 }
-
-                // Document-level Ctrl+C handler copies xterm selection.
-                // Required because disabled textarea blocks xterm's own key
-                // event pipeline on some browsers.
-                const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'c') {
-                        const selection = terminal.getSelection();
-                        if (selection) {
-                            e.preventDefault();
-                            navigator.clipboard.writeText(selection);
-                        }
-                    }
-                };
-                document.addEventListener('keydown', onDocKeyDown);
-
-                // Add support for capturing keys
-                terminal.attachCustomKeyEventHandler((e: KeyboardEvent) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'c') {
-                        const selection = terminal.getSelection();
-                        if (selection) {
-                            navigator.clipboard.writeText(selection);
-                        }
-                        return false;
-                    }
-                    return true;
-                });
 
                 // Set up ResizeObserver to watch for container size changes
                 resizeObserverRef.current = new ResizeObserver(debouncedFit);
@@ -243,17 +260,11 @@ const Console = () => {
                 if (ref.current) {
                     resizeObserverRef.current.observe(ref.current);
                 }
-
-                keyDownRef.current = onDocKeyDown;
             }
         }
 
         // Cleanup function to dispose terminal when component unmounts
         return () => {
-            if (keyDownRef.current) {
-                document.removeEventListener('keydown', keyDownRef.current);
-                keyDownRef.current = null;
-            }
             if (terminal.element) {
                 terminal.dispose();
             }
